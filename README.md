@@ -10,6 +10,7 @@
 - Youhua PT1570-H10-CT 2.5G（`youhua-pt1570-h10-ct-2p5g`）
 - Youhua PT1570-H10-CU 2.5G（`youhua-pt1570-h10-cu-2p5g`）
 - Youhua PT1570-R10-CU 4GE（`youhua-pt1570-r10-cu-4ge`）
+- VSOL V2905H（`vsol,v2905h`）
 
 > 注意：不接受为旧版 BL2/BL31 机型新增适配配置的 PR。已知有问题的旧版 BL2/BL31 包括：
 >
