@@ -2,13 +2,54 @@
 
 use sha2::{Digest, Sha256};
 
-pub const BOOT_SIZE: usize = 0x20_0000;
-pub const FIP_SIZE: usize = 0xc_0000;
-pub const FIP_OFFSETS: [usize; 2] = [0x4_0000, 0x10_0000];
+/// Geometry of one board family's boot partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootLayout {
+    pub boot_size: usize,
+    pub fip_offsets: [usize; 2],
+    pub fip_size: usize,
+}
+
+/// Standard RTL9617C boards: 2 MiB boot, two 768 KiB FIP slots.
+pub const LAYOUT_2M: BootLayout = BootLayout {
+    boot_size: 0x20_0000,
+    fip_offsets: [0x4_0000, 0x10_0000],
+    fip_size: 0xc_0000,
+};
+
+/// Generic X67S (RTL9615C/RTL9617C): 2816 KiB boot, two 1152 KiB FIP slots
+/// with a 512 KiB reserved gap between them (matching stock mtdparts).
+pub const LAYOUT_X67S: BootLayout = BootLayout {
+    boot_size: 0x2c_0000,
+    fip_offsets: [0x4_0000, 0x18_0000],
+    fip_size: 0x12_0000,
+};
+
+pub const BOOT_SIZE: usize = LAYOUT_2M.boot_size;
+pub const FIP_SIZE: usize = LAYOUT_2M.fip_size;
+pub const FIP_OFFSETS: [usize; 2] = LAYOUT_2M.fip_offsets;
 pub const ERASE_SIZE: usize = 0x2_0000;
 
-const GPT_HEADERS: [usize; 2] = [0x200, BOOT_SIZE - 0x200];
-const GPT_TABLES: [usize; 2] = [0x400, BOOT_SIZE - 0x4200];
+pub fn layout_for_boot_size(size: usize) -> Result<BootLayout, String> {
+    match size {
+        x if x == LAYOUT_2M.boot_size => Ok(LAYOUT_2M),
+        x if x == LAYOUT_X67S.boot_size => Ok(LAYOUT_X67S),
+        _ => Err(format!(
+            "Unsupported boot partition size {size} bytes (expected {} or {})",
+            LAYOUT_2M.boot_size, LAYOUT_X67S.boot_size
+        )),
+    }
+}
+
+impl BootLayout {
+    pub fn gpt_headers(&self) -> [usize; 2] {
+        [0x200, self.boot_size - 0x200]
+    }
+
+    pub fn gpt_tables(&self) -> [usize; 2] {
+        [0x400, self.boot_size - 0x4200]
+    }
+}
 const GPT_HEADER_BYTES: usize = 92;
 const GPT_TABLE_BYTES: usize = 0x4000;
 const GPT_ENTRY_BYTES: usize = 128;
@@ -157,22 +198,17 @@ pub fn parse(slot: &[u8]) -> Result<Fip, String> {
 }
 
 pub fn parse_boot_image(image: &[u8]) -> Result<[Fip; 2], String> {
-    if image.len() != BOOT_SIZE {
-        return Err(format!(
-            "Boot image is {} bytes; the boot partition is {BOOT_SIZE}",
-            image.len()
-        ));
-    }
-    for header in GPT_HEADERS {
+    let layout = layout_for_boot_size(image.len())?;
+    for header in layout.gpt_headers() {
         if &image[header..header + 8] != b"EFI PART" {
             return Err(format!("GPT signature is missing at 0x{header:x}"));
         }
     }
 
-    let first = parse(&image[FIP_OFFSETS[0]..FIP_OFFSETS[0] + FIP_SIZE])?;
-    let second = parse(&image[FIP_OFFSETS[1]..FIP_OFFSETS[1] + FIP_SIZE])?;
-    let slot = &image[FIP_OFFSETS[0]..];
-    let mirror = &image[FIP_OFFSETS[1]..];
+    let first = parse(&image[layout.fip_offsets[0]..layout.fip_offsets[0] + layout.fip_size])?;
+    let second = parse(&image[layout.fip_offsets[1]..layout.fip_offsets[1] + layout.fip_size])?;
+    let slot = &image[layout.fip_offsets[0]..];
+    let mirror = &image[layout.fip_offsets[1]..];
     for (uuid, name) in [
         (UUID_TB_FW, "BL2"),
         (UUID_BL31, "BL31"),
@@ -201,10 +237,12 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-fn gpt_checksums_valid(image: &[u8]) -> bool {
+fn gpt_checksums_valid(image: &[u8], layout: BootLayout) -> bool {
     let mut header = [0u8; GPT_HEADER_BYTES];
-    for (index, header_offset) in GPT_HEADERS.into_iter().enumerate() {
-        let table_offset = GPT_TABLES[index];
+    let gpt_headers = layout.gpt_headers();
+    let gpt_tables = layout.gpt_tables();
+    for (index, header_offset) in gpt_headers.into_iter().enumerate() {
+        let table_offset = gpt_tables[index];
         if &image[header_offset..header_offset + 8] != b"EFI PART"
             || read_u32_le(image, header_offset + 12) != GPT_HEADER_BYTES as u32
             || read_u64_le(image, header_offset + 72) != (table_offset / 512) as u64
@@ -225,9 +263,10 @@ fn gpt_checksums_valid(image: &[u8]) -> bool {
     true
 }
 
-fn gpt_fip_sizes_valid(image: &[u8], next: &[u8]) -> bool {
-    for (index, offset) in FIP_OFFSETS.iter().enumerate() {
-        let fip = &next[*offset..*offset + FIP_SIZE];
+fn gpt_fip_sizes_valid(image: &[u8], next: &[u8], layout: BootLayout) -> bool {
+    let gpt_tables = layout.gpt_tables();
+    for (index, offset) in layout.fip_offsets.iter().enumerate() {
+        let fip = &next[*offset..*offset + layout.fip_size];
         let mut used = 0usize;
         let mut cursor = TOC_HEADER_SIZE;
         while cursor < TOC_LIMIT && !fip[cursor..cursor + 16].iter().all(|byte| *byte == 0) {
@@ -236,16 +275,16 @@ fn gpt_fip_sizes_valid(image: &[u8], next: &[u8]) -> bool {
             cursor += TOC_ENTRY_SIZE;
         }
 
-        for table in GPT_TABLES {
+        for table in gpt_tables {
             let entry = table + index * GPT_ENTRY_BYTES;
             let first = read_u64_le(image, entry + 32);
             let last = read_u64_le(image, entry + 40);
-            let slot_end = ((offset + FIP_SIZE) / 512) as u64;
+            let slot_end = ((offset + layout.fip_size) / 512) as u64;
             if first != (offset / 512) as u64
                 || last < first
                 || last >= slot_end
                 || last - first + 1 < (used as u64).div_ceil(512)
-                || last != read_u64_le(image, GPT_TABLES[0] + index * GPT_ENTRY_BYTES + 40)
+                || last != read_u64_le(image, gpt_tables[0] + index * GPT_ENTRY_BYTES + 40)
             {
                 return false;
             }
@@ -254,15 +293,17 @@ fn gpt_fip_sizes_valid(image: &[u8], next: &[u8]) -> bool {
     true
 }
 
-fn gpt_variable(offset: usize) -> bool {
-    for (index, header) in GPT_HEADERS.into_iter().enumerate() {
+fn gpt_variable(offset: usize, layout: BootLayout) -> bool {
+    let gpt_headers = layout.gpt_headers();
+    let gpt_tables = layout.gpt_tables();
+    for (index, header) in gpt_headers.into_iter().enumerate() {
         if (offset >= header + 0x10 && offset < header + 0x14)
             || (offset >= header + 0x38 && offset < header + 0x48)
             || (offset >= header + 0x58 && offset < header + 0x5c)
         {
             return true;
         }
-        let table = GPT_TABLES[index];
+        let table = gpt_tables[index];
         if offset >= table && offset < table + GPT_TABLE_BYTES {
             let field = (offset - table) % GPT_ENTRY_BYTES;
             if (offset < table + 2 * GPT_ENTRY_BYTES && (0x28..0x30).contains(&field))
@@ -275,41 +316,56 @@ fn gpt_variable(offset: usize) -> bool {
     false
 }
 
-fn same_boot_layout(current: &[u8], next: &[u8], start: usize, end: usize) -> bool {
-    (start..end).all(|offset| current[offset] == next[offset] || gpt_variable(offset))
+fn same_boot_layout(
+    current: &[u8],
+    next: &[u8],
+    start: usize,
+    end: usize,
+    layout: BootLayout,
+) -> bool {
+    (start..end).all(|offset| {
+        current[offset] == next[offset] || gpt_variable(offset, layout)
+    })
 }
 
 pub fn preserves_device(next: &[u8], current: &[u8]) -> Result<(), String> {
-    if current.len() != BOOT_SIZE {
-        return Err("The current boot partition is not 2 MiB".to_string());
+    let layout = layout_for_boot_size(current.len())?;
+    if next.len() != layout.boot_size {
+        return Err(format!(
+            "The uploaded boot image is {} bytes; this device uses {}",
+            next.len(),
+            layout.boot_size
+        ));
     }
     let image = parse_boot_image(next)?;
-    if !gpt_checksums_valid(current) {
+    if !gpt_checksums_valid(current, layout) {
         return Err("The GPT on this device fails its own checksums".to_string());
     }
-    if !gpt_checksums_valid(next) {
+    if !gpt_checksums_valid(next, layout) {
         return Err("The new image's GPT fails its own checksums".to_string());
     }
-    if !gpt_fip_sizes_valid(current, next) {
+    if !gpt_fip_sizes_valid(current, next, layout) {
         return Err("The new FIP does not fit the FIP partitions on this device".to_string());
     }
-    if !gpt_fip_sizes_valid(next, next) {
+    if !gpt_fip_sizes_valid(next, next, layout) {
         return Err("The new image's GPT does not describe its own FIP copies".to_string());
     }
-    if !same_boot_layout(current, next, 0, FIP_OFFSETS[0]) {
+    if !same_boot_layout(current, next, 0, layout.fip_offsets[0], layout) {
         return Err("The new image changes the GPT area of this device".to_string());
     }
-    if !same_boot_layout(current, next, 0x1c_0000, BOOT_SIZE) {
+    let tail = layout.fip_offsets[1] + layout.fip_size;
+    if !same_boot_layout(current, next, tail, layout.boot_size, layout) {
         return Err("The new image changes the reserved tail of this device".to_string());
     }
 
-    let old = parse(&current[FIP_OFFSETS[0]..FIP_OFFSETS[0] + FIP_SIZE])
+    let base = layout.fip_offsets[0];
+    let old = parse(&current[base..base + layout.fip_size])
         .map_err(|error| format!("The boot partition on this device cannot be parsed: {error}"))?;
     for (uuid, name) in [(UUID_TB_FW, "BL2"), (UUID_BL31, "BL31")] {
         let a = old.require(&uuid, name)?;
         let b = image[0].require(&uuid, name)?;
-        if current[FIP_OFFSETS[0] + a.offset..FIP_OFFSETS[0] + a.offset + a.size]
-            != next[FIP_OFFSETS[0] + b.offset..FIP_OFFSETS[0] + b.offset + b.size]
+        if current[base + a.offset..base + a.offset + a.size]
+            != next[base + b.offset..base + b.offset + b.size]
         {
             return Err(format!(
                 "The uploaded image's {name} does not match the one on this device; \
@@ -326,7 +382,17 @@ pub(crate) mod fixture {
     use super::*;
 
     pub fn boot_image(bl2: &[u8], bl31: &[u8], bl33: &[u8], certs: usize) -> Vec<u8> {
-        let mut fip = vec![0u8; FIP_SIZE];
+        boot_image_with_layout(bl2, bl31, bl33, certs, LAYOUT_2M)
+    }
+
+    pub fn boot_image_with_layout(
+        bl2: &[u8],
+        bl31: &[u8],
+        bl33: &[u8],
+        certs: usize,
+        layout: BootLayout,
+    ) -> Vec<u8> {
+        let mut fip = vec![0u8; layout.fip_size];
         fip[..4].copy_from_slice(&TOC_MAGIC);
         let mut cursor = TOC_HEADER_SIZE;
         let mut body = TOC_HEADER_SIZE + (3 + certs + 1) * TOC_ENTRY_SIZE;
@@ -348,22 +414,24 @@ pub(crate) mod fixture {
         }
         fip[cursor + 16..cursor + 24].copy_from_slice(&(body as u64).to_le_bytes());
 
-        let mut image = vec![0u8; BOOT_SIZE];
-        for offset in FIP_OFFSETS {
-            image[offset..offset + FIP_SIZE].copy_from_slice(&fip);
+        let mut image = vec![0u8; layout.boot_size];
+        for offset in layout.fip_offsets {
+            image[offset..offset + layout.fip_size].copy_from_slice(&fip);
         }
-        for table in GPT_TABLES {
-            for (index, offset) in FIP_OFFSETS.iter().enumerate() {
+        let gpt_tables = layout.gpt_tables();
+        for table in gpt_tables {
+            for (index, offset) in layout.fip_offsets.iter().enumerate() {
                 let entry = table + index * GPT_ENTRY_BYTES;
                 image[entry..entry + 16].fill(0x40 + index as u8);
                 image[entry + 32..entry + 40]
                     .copy_from_slice(&((offset / 512) as u64).to_le_bytes());
-                image[entry + 40..entry + 48]
-                    .copy_from_slice(&(((offset + FIP_SIZE) / 512 - 1) as u64).to_le_bytes());
+                image[entry + 40..entry + 48].copy_from_slice(
+                    &(((offset + layout.fip_size) / 512 - 1) as u64).to_le_bytes(),
+                );
             }
         }
-        for (index, header) in GPT_HEADERS.into_iter().enumerate() {
-            let table = GPT_TABLES[index];
+        for (index, header) in layout.gpt_headers().into_iter().enumerate() {
+            let table = gpt_tables[index];
             image[header..header + 8].copy_from_slice(b"EFI PART");
             image[header + 12..header + 16]
                 .copy_from_slice(&(GPT_HEADER_BYTES as u32).to_le_bytes());

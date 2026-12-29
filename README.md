@@ -10,6 +10,7 @@
 - Youhua PT1570-H10-CT 2.5G（`youhua-pt1570-h10-ct-2p5g`）
 - Youhua PT1570-H10-CU 2.5G（`youhua-pt1570-h10-cu-2p5g`）
 - Youhua PT1570-R10-CU 4GE（`youhua-pt1570-r10-cu-4ge`）
+- Generic X67S（`generic-x67s`）
 
 > 注意：不接受为旧版 BL2/BL31 机型新增适配配置的 PR。已知有问题的旧版 BL2/BL31 包括：
 >
@@ -57,6 +58,15 @@ bl33       = <BL33 payload 的 SHA-256>
 
 机型按原厂 `mtd0` 中 FIP 的 BL2、BL31、BL33 三个 payload 的 SHA-256 识别。
 刷入时只校验上传镜像的 BL2、BL31 与本机 `mtd0` 逐字节一致。
+
+## Boot 分区几何
+
+工具按设备 `mtd0` 大小自动选择 FIP 布局：
+
+| 机型族 | boot 大小 | FIP0 / FIP1 | FIP 槽容量 |
+| --- | ---: | --- | ---: |
+| 标准 RTL9617C | 0x200000 (2 MiB) | 0x40000 / 0x100000 | 0xc0000 |
+| Generic X67S | 0x2c0000 (2816 KiB) | 0x40000 / 0x180000 | 0x120000 |
 页面会显示识别出的机型，可能存在候选型号，请选择对应硬件版本的 U-Boot 镜像。
 
 ## 内核模块

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::board;
-use crate::fip::{self, BOOT_SIZE, FIP_OFFSETS, FIP_SIZE, UUID_BL33};
+use crate::fip::{self, UUID_BL33};
 
 #[derive(Debug, Clone)]
 pub struct Plan {
@@ -21,25 +21,28 @@ impl Plan {
 }
 
 pub fn plan(current: &[u8], upload: &[u8]) -> Result<Plan, String> {
-    if current.len() != BOOT_SIZE {
+    let layout = fip::layout_for_boot_size(current.len()).map_err(|_| {
+        format!(
+            "The boot partition is {} bytes; supported sizes are {} or {}",
+            current.len(),
+            fip::LAYOUT_2M.boot_size,
+            fip::LAYOUT_X67S.boot_size
+        )
+    })?;
+    if upload.len() != layout.boot_size {
         return Err(format!(
-            "The boot partition is {} bytes; this platform uses {BOOT_SIZE}",
-            current.len()
-        ));
-    }
-    if upload.len() != BOOT_SIZE {
-        return Err(format!(
-            "The upload is {} bytes. Upload a complete {BOOT_SIZE}-byte boot image instead",
-            upload.len()
+            "The upload is {} bytes. Upload a complete {}-byte boot image instead",
+            upload.len(),
+            layout.boot_size
         ));
     }
 
     let parsed = fip::parse_boot_image(upload)?;
     // The install writes each slot from this image; two diverging slots
     // would leave the fallback slot unverified, so require byte equality.
-    let first = FIP_OFFSETS[0];
-    for offset in FIP_OFFSETS {
-        if upload[first..first + FIP_SIZE] != upload[offset..offset + FIP_SIZE] {
+    let first = layout.fip_offsets[0];
+    for offset in layout.fip_offsets {
+        if upload[first..first + layout.fip_size] != upload[offset..offset + layout.fip_size] {
             return Err("The two FIP slots of the upload disagree".to_string());
         }
     }
@@ -47,7 +50,8 @@ pub fn plan(current: &[u8], upload: &[u8]) -> Result<Plan, String> {
     fip::preserves_device(upload, current)?;
 
     let entry = parsed[0].require(&UUID_BL33, "BL33/U-Boot")?.clone();
-    let digests = fip::payload_digests(&current[FIP_OFFSETS[0]..FIP_OFFSETS[0] + FIP_SIZE])
+    let base = layout.fip_offsets[0];
+    let digests = fip::payload_digests(&current[base..base + layout.fip_size])
         .map_err(|error| format!("The boot partition on this device cannot be parsed: {error}"))?;
     let board = board::identify(&digests);
     let unknown_variant = !board::known_boot(&digests);
@@ -62,7 +66,7 @@ pub fn plan(current: &[u8], upload: &[u8]) -> Result<Plan, String> {
     Ok(Plan {
         bl33_offset: entry.offset,
         bl33_size: entry.size,
-        bl33_capacity: parsed[0].capacity(&entry, FIP_SIZE),
+        bl33_capacity: parsed[0].capacity(&entry, layout.fip_size),
         image: upload.to_vec(),
         board,
         unknown_variant,
@@ -75,6 +79,7 @@ mod tests {
     use super::*;
     use crate::board;
     use crate::fip::fixture::{arm64, boot_image};
+    use crate::fip::{FIP_OFFSETS, FIP_SIZE};
 
     fn board(name: &str) -> &'static board::Board {
         board::all()
@@ -193,6 +198,16 @@ mod tests {
         upload[FIP_OFFSETS[1] + 0xb1000] ^= 0xff;
         let error = plan(&stock(unit), &upload).unwrap_err();
         assert!(error.contains("disagree"), "{error}");
+    }
+
+    #[test]
+    fn accepts_the_x67s_stock_boot_image() {
+        let current = include_bytes!("../tests/fixtures/x67s-stock-mtd0.bin");
+        let outcome = plan(current, current).unwrap();
+        assert_eq!(outcome.board.unwrap().name, "X67S");
+        assert!(!outcome.unknown_variant);
+        assert!(outcome.warning.is_empty());
+        assert_eq!(outcome.image.len(), fip::LAYOUT_X67S.boot_size);
     }
 
     #[test]

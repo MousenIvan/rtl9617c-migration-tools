@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 use crate::board;
-use crate::fip::{self, BOOT_SIZE, ERASE_SIZE, FIP_OFFSETS, FIP_SIZE};
+use crate::fip::{self, ERASE_SIZE};
 use crate::loader;
 use crate::mtd::{self, MtdDevice};
 use std::os::unix::fs::FileExt;
@@ -61,14 +61,19 @@ pub fn identify_device(partitions: &[mtd::Partition]) -> DeviceIdentity {
             ));
         }
     };
-    let mut image = vec![0u8; BOOT_SIZE];
+    let layout = match fip::layout_for_boot_size(partition.size as usize) {
+        Ok(layout) => layout,
+        Err(error) => return fail(error),
+    };
+    let mut image = vec![0u8; layout.boot_size];
     if let Err(error) = file.read_exact_at(&mut image, 0) {
         return fail(format!(
             "cannot read {} ({error})",
             partition.path.display()
         ));
     }
-    let digests = match fip::payload_digests(&image[FIP_OFFSETS[0]..FIP_OFFSETS[0] + FIP_SIZE]) {
+    let base = layout.fip_offsets[0];
+    let digests = match fip::payload_digests(&image[base..base + layout.fip_size]) {
         Ok(digests) => digests,
         Err(error) => return fail(format!("boot partition is not a valid FIP image ({error})")),
     };
@@ -84,10 +89,9 @@ pub fn flash_into(
     override_unknown: bool,
 ) -> Result<String, FlashError> {
     let target = device.partition.path.display().to_string();
-    if device.partition.size != BOOT_SIZE as u64
-        || device.erase_size != ERASE_SIZE as u64
-        || !device.is_nand()
-    {
+    let layout = fip::layout_for_boot_size(device.partition.size as usize)
+        .map_err(FlashError::fatal)?;
+    if device.erase_size != ERASE_SIZE as u64 || !device.is_nand() {
         return Err(FlashError::fatal(format!(
             "{target} is not the expected NAND boot partition: size {}, eraseblock {}, type {}",
             device.partition.size, device.erase_size, device.mtd_type
@@ -99,7 +103,7 @@ pub fn flash_into(
         )));
     }
 
-    let mut current = vec![0u8; BOOT_SIZE];
+    let mut current = vec![0u8; layout.boot_size];
     device
         .read_exact_at(0, &mut current)
         .map_err(|error| FlashError::fatal(format!("Reading {target} failed: {error}")))?;
@@ -112,14 +116,14 @@ pub fn flash_into(
         });
     }
 
-    let span = FIP_OFFSETS[1] + FIP_SIZE - FIP_OFFSETS[0];
+    let span = layout.fip_offsets[1] + layout.fip_size - layout.fip_offsets[0];
     device
-        .check_range_good(FIP_OFFSETS[0] as u64, span as u64)
+        .check_range_good(layout.fip_offsets[0] as u64, span as u64)
         .map_err(FlashError::fatal)?;
 
     let mut blocks = 0usize;
-    for offset in FIP_OFFSETS.iter().rev() {
-        for block in (*offset..offset + FIP_SIZE).step_by(ERASE_SIZE) {
+    for offset in layout.fip_offsets.iter().rev() {
+        for block in (*offset..offset + layout.fip_size).step_by(ERASE_SIZE) {
             device
                 .write_eraseblock(block as u64, &plan.image[block..block + ERASE_SIZE])
                 .map_err(|error| {

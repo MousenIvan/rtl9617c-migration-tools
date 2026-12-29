@@ -294,6 +294,20 @@ mod tests {
     }
 
     #[test]
+    fn identifies_x67s_stock_boot() {
+        let image = include_bytes!("../tests/fixtures/x67s-stock-mtd0.bin");
+        assert_eq!(image.len(), crate::fip::LAYOUT_X67S.boot_size);
+        let layout = crate::fip::LAYOUT_X67S;
+        let digests = crate::fip::payload_digests(
+            &image[layout.fip_offsets[0]..layout.fip_offsets[0] + layout.fip_size],
+        )
+        .unwrap();
+        let board = identify(&digests).expect("X67S is configured");
+        assert_eq!(board.name, "X67S");
+        assert_eq!(board.compatible, "generic,x67s-rtl9615c");
+    }
+
+    #[test]
     fn rejects_unknown_keys_and_bad_digests() {
         assert!(parse("name = A\nbogus = B\ncompatible = a,b\nbl2 = 00\nbl31 = 11\nbl33 = 22\n").is_err());
         assert!(parse("name = A\ncompatible = a,b\nbl2 = 00\nbl31 = 11\nbl33 = 22\n").is_err());

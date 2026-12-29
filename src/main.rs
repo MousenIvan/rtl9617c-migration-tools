@@ -15,7 +15,7 @@ mod linux_app {
     use tokio_util::io::ReaderStream;
 
     const INDEX_HTML: &str = include_str!("index.html");
-    const MAX_UPLOAD_SIZE: usize = fip::BOOT_SIZE + 1024 * 1024;
+    const MAX_UPLOAD_SIZE: usize = fip::LAYOUT_X67S.boot_size + 1024 * 1024;
     static FLASH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 
     #[derive(Serialize)]
@@ -229,7 +229,7 @@ mod linux_app {
             return json_response(
                 StatusCode::BAD_REQUEST,
                 None,
-                format!("Select a complete {}-byte boot image", fip::BOOT_SIZE),
+                "Select a complete boot image (2097152 or 2883584 bytes)".to_string(),
             );
         };
         if FLASH_IN_PROGRESS
